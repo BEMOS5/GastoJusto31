@@ -1,0 +1,567 @@
+/*
+ * Monitor de Consumo Eléctrico con PZEM-004T, ESP32, Relé y LCD I2C
+ * 
+ * CONEXIONES:
+ * 
+ * LCD I2C 16x2:
+ * - GND → GND
+ * - VCC → 5V
+ * - SDA → GPIO 21
+ * - SCL → GPIO 22
+ * 
+ * PZEM-004T:
+ * - TX (PZEM) → GPIO 17 (RX2 del ESP32)
+ * - RX (PZEM) → GPIO 16 (TX2 del ESP32)
+ * - 5V → 5V
+ * - GND → GND
+ * 
+ * Módulo Relé:
+ * - VCC → 5V
+ * - GND → GND
+ * - IN → GPIO 25
+ * 
+ * LIBRERÍAS NECESARIAS:
+ * - PZEM004Tv30 (por Jakub Mandula)
+ * - ESPAsyncWebServer
+ * - AsyncTCP
+ * - ArduinoJson
+ * - LiquidCrystal_I2C (por Frank de Brabander)
+ */
+
+#include <WiFi.h>
+#include <ESPAsyncWebServer.h>
+#include <PZEM004Tv30.h>
+#include <ArduinoJson.h>
+#include <Preferences.h>
+#include <LiquidCrystal_I2C.h>
+
+// --- CONFIGURACIÓN WiFi ---
+const char* ssid = "wifiesp32";
+const char* password = "84208080";
+
+// --- CONFIGURACIÓN DE HARDWARE ---
+const int RELAY_PIN = 25;
+
+// PZEM en Serial2 (RX=17, TX=16)
+PZEM004Tv30 pzem(Serial2, 16, 17);
+
+// LCD I2C (dirección 0x27, 16 columnas, 2 filas)
+// Si no funciona, prueba con 0x3F
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// Preferencias para guardar precio
+Preferences preferences;
+float precioPorKWh = 120.0; // Precio por defecto en CLP
+
+// Variables de estado
+bool relayState = LOW;
+unsigned long lastUpdate = 0;
+const unsigned long UPDATE_INTERVAL = 1000;
+unsigned long lastLCDUpdate = 0;
+const unsigned long LCD_UPDATE_INTERVAL = 2000;
+
+// Servidor web
+AsyncWebServer server(80);
+
+// Variables de lecturas
+float voltage = 0.0;
+float current = 0.0;
+float power = 0.0;
+float energy = 0.0;
+float frequency = 0.0;
+float pf = 0.0;
+float costoActual = 0.0;
+float costoAcumulado = 0.0;
+
+// --- FUNCIONES ---
+
+void setupLCD() {
+  lcd.init();
+  lcd.backlight();
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Monitor Electric");
+  lcd.setCursor(0, 1);
+  lcd.print("Iniciando...");
+}
+
+void updateLCD() {
+  if (voltage > 1.0 && (millis() - lastLCDUpdate) >= LCD_UPDATE_INTERVAL) {
+    lastLCDUpdate = millis();
+    lcd.clear();
+    
+    // Línea 1: Potencia | Voltaje | Estado
+    lcd.setCursor(0, 0);
+    lcd.print(power, 0);
+    lcd.print("W ");
+    lcd.print(voltage, 0);
+    lcd.print("V");
+    lcd.print(relayState ? " ON" : "OFF");
+    
+    // Línea 2: Costo Acumulado
+    lcd.setCursor(0, 1);
+    lcd.print("Cost:$");
+    lcd.print(round(costoAcumulado * 10) / 10.0, 1);
+  }
+}
+
+void controlRelay(bool state) {
+  relayState = state;
+  digitalWrite(RELAY_PIN, relayState);
+  Serial.printf("Relé: %s\n", relayState ? "ON" : "OFF");
+}
+
+void leerDatosPZEM() {
+  voltage = pzem.voltage();
+  if (isnan(voltage)) voltage = 0.0;
+
+  current = pzem.current();
+  if (isnan(current)) current = 0.0;
+
+  power = pzem.power();
+  if (isnan(power)) power = 0.0;
+
+  energy = pzem.energy();
+  if (isnan(energy)) energy = 0.0;
+
+  frequency = pzem.frequency();
+  if (isnan(frequency)) frequency = 0.0;
+
+  pf = pzem.pf();
+  if (isnan(pf)) pf = 0.0;
+
+  costoAcumulado = energy * precioPorKWh;
+  costoActual = (power / 1000.0) * precioPorKWh;
+
+  Serial.printf("V:%.1f I:%.3fA P:%.1fW E:%.3fkWh $%.2f R:%s\n",
+                voltage, current, power, energy, costoAcumulado,
+                relayState ? "ON" : "OFF");
+}
+
+String getDatosJSON() {
+  StaticJsonDocument<350> doc;
+  
+  doc["voltage"] = round(voltage * 10) / 10.0;
+  doc["current"] = round(current * 1000) / 1000.0;
+  doc["power"] = round(power * 10) / 10.0;
+  doc["energy"] = round(energy * 1000) / 1000.0;
+  doc["frequency"] = round(frequency * 10) / 10.0;
+  doc["pf"] = round(pf * 100) / 100.0;
+  doc["costoActual"] = round(costoActual * 100) / 100.0;
+  doc["costoAcumulado"] = round(costoAcumulado * 100) / 100.0;
+  doc["precioPorKWh"] = precioPorKWh;
+  doc["relayState"] = relayState ? 1 : 0;
+  doc["timestamp"] = millis();
+  
+  String output;
+  serializeJson(doc, output);
+  return output;
+}
+
+void setupServer() {
+  server.on("/", HTTP_GET, [](AsyncWebServerRequest *request){
+    request->send(200, "text/html", getHTML());
+  });
+
+  server.on("/api/datos", HTTP_GET, [](AsyncWebServerRequest *request){
+    request->send(200, "application/json", getDatosJSON());
+  });
+
+  server.on("/api/reset", HTTP_GET, [](AsyncWebServerRequest *request){
+    pzem.resetEnergy();
+    energy = 0.0;
+    costoAcumulado = 0.0;
+    request->send(200, "text/plain", "Energía reseteada");
+  });
+
+  server.on("/api/relay", HTTP_GET, [](AsyncWebServerRequest *request){
+    if (request->hasParam("state")) {
+      String stateStr = request->getParam("state")->value();
+      bool newState = stateStr.equalsIgnoreCase("on");
+      controlRelay(newState);
+      
+      String response = newState ? "Relé Encendido" : "Relé Apagado";
+      request->send(200, "text/plain", response);
+    } else {
+      request->send(400, "text/plain", "Falta parámetro 'state'");
+    }
+  });
+
+  server.on("/api/precio", HTTP_GET, [](AsyncWebServerRequest *request){
+    if (request->hasParam("valor")) {
+      String valor = request->getParam("valor")->value();
+      precioPorKWh = valor.toFloat();
+      preferences.putFloat("kwh_price", precioPorKWh);
+      request->send(200, "text/plain", "Precio actualizado: $" + valor);
+    } else {
+      request->send(400, "text/plain", "Falta parámetro 'valor'");
+    }
+  });
+}
+
+// --- SETUP ---
+
+void setup() {
+  Serial.begin(115200);
+  Serial.println("\n=== Monitor Eléctrico ESP32 v2.0 ===");
+  
+  // Configurar relé
+  pinMode(RELAY_PIN, OUTPUT);
+  digitalWrite(RELAY_PIN, LOW);
+  
+  // Cargar precio guardado
+  preferences.begin("pzem-config", false);
+  precioPorKWh = preferences.getFloat("kwh_price", 120.0);
+  Serial.printf("Precio kWh: $%.2f\n", precioPorKWh);
+  
+  // Inicializar PZEM
+  Serial2.begin(9600, SERIAL_8N1, 17, 16);
+  
+  // Inicializar LCD
+  setupLCD();
+  delay(2000);
+  
+  // Conectar WiFi
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+  
+  lcd.setCursor(0, 1);
+  lcd.print("WiFi...");
+  
+  int intentos = 0;
+  while (WiFi.status() != WL_CONNECTED && intentos < 40) {
+    delay(500);
+    Serial.print(".");
+    intentos++;
+  }
+  
+  Serial.println();
+  
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("IP: ");
+    Serial.println(WiFi.localIP());
+    
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("WiFi Conectado!");
+    lcd.setCursor(0, 1);
+    lcd.print(WiFi.localIP());
+    delay(3000);
+  } else {
+    Serial.println("Error WiFi");
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Error WiFi");
+  }
+  
+  // Iniciar servidor
+  setupServer();
+  server.begin();
+  Serial.println("Servidor iniciado");
+}
+
+// --- LOOP ---
+
+void loop() {
+  if (millis() - lastUpdate >= UPDATE_INTERVAL) {
+    lastUpdate = millis();
+    leerDatosPZEM();
+  }
+  
+  updateLCD();
+}
+
+// --- HTML ---
+
+String getHTML() {
+  return R"rawliteral(
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>⚡ Monitor Eléctrico</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        html { font-family: 'Inter', sans-serif; }
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+    </style>
+</head>
+<body class="bg-gray-100 dark:bg-gray-900 text-gray-900 dark:text-gray-100">
+
+    <div id="toast-container" class="fixed top-5 right-5 z-50 space-y-2"></div>
+
+    <div id="confirmation-modal" class="fixed inset-0 bg-gray-900 bg-opacity-75 z-50 flex items-center justify-center hidden">
+        <div class="bg-white dark:bg-gray-800 p-6 rounded-lg shadow-2xl w-full max-w-sm">
+            <h3 class="text-lg font-semibold mb-4" id="modal-title">Confirmar</h3>
+            <p class="text-sm text-gray-600 dark:text-gray-400 mb-6" id="modal-message">¿Continuar?</p>
+            <div class="flex justify-end space-x-3">
+                <button onclick="hideModal(false)" class="px-4 py-2 text-sm bg-gray-200 rounded-md hover:bg-gray-300">
+                    Cancelar
+                </button>
+                <button onclick="hideModal(true)" id="modal-confirm-btn" class="px-4 py-2 text-sm text-white bg-red-600 rounded-md hover:bg-red-700">
+                    Confirmar
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <header class="bg-green-600 shadow-md">
+        <div class="max-w-7xl mx-auto py-6 px-4">
+            <h1 class="text-3xl font-bold text-white">Monitor Eléctrico ESP32</h1>
+            <p class="text-green-200 text-sm mt-1">PZEM-004T + Control de Relé</p>
+        </div>
+    </header>
+
+    <main class="max-w-7xl mx-auto py-8 px-4">
+        
+        <div class="bg-white dark:bg-gray-800 shadow-lg rounded-xl p-6 mb-8 border-t-4 border-yellow-500">
+            <div class="flex flex-col sm:flex-row items-center justify-between">
+                <div class="mb-4 sm:mb-0">
+                    <h2 class="text-xl font-semibold">Control de Relé</h2>
+                    <p class="text-sm text-gray-500">Encender/Apagar carga</p>
+                </div>
+                <div class="flex items-center space-x-4">
+                    <span id="relay-status" class="px-4 py-2 font-bold rounded-full text-xs uppercase">--</span>
+                    <button id="relay-toggle-btn" onclick="preToggleRelay()" class="px-6 py-3 font-semibold text-white rounded-full shadow-lg transition-transform hover:scale-105">
+                        Cargando...
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <section class="mb-8">
+            <h2 class="text-2xl font-bold mb-4">📊 Métricas en Tiempo Real</h2>
+            <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
+                
+                <div class="bg-white dark:bg-gray-800 p-5 rounded-xl shadow-lg border-b-4 border-blue-500">
+                    <p class="text-sm font-medium text-gray-500">Voltaje</p>
+                    <div class="flex items-end justify-between mt-1">
+                        <span id="voltage" class="text-3xl font-extrabold text-blue-600">--</span>
+                        <span class="text-lg text-gray-400">V</span>
+                    </div>
+                </div>
+
+                <div class="bg-white dark:bg-gray-800 p-5 rounded-xl shadow-lg border-b-4 border-orange-500">
+                    <p class="text-sm font-medium text-gray-500">Corriente</p>
+                    <div class="flex items-end justify-between mt-1">
+                        <span id="current" class="text-3xl font-extrabold text-orange-600">--</span>
+                        <span class="text-lg text-gray-400">A</span>
+                    </div>
+                </div>
+
+                <div class="bg-white dark:bg-gray-800 p-5 rounded-xl shadow-lg border-b-4 border-red-500">
+                    <p class="text-sm font-medium text-gray-500">Potencia</p>
+                    <div class="flex items-end justify-between mt-1">
+                        <span id="power" class="text-3xl font-extrabold text-red-600">--</span>
+                        <span class="text-lg text-gray-400">W</span>
+                    </div>
+                </div>
+
+                <div class="bg-white dark:bg-gray-800 p-5 rounded-xl shadow-lg border-b-4 border-indigo-500">
+                    <p class="text-sm font-medium text-gray-500">Energía</p>
+                    <div class="flex items-end justify-between mt-1">
+                        <span id="energy" class="text-3xl font-extrabold text-indigo-600">--</span>
+                        <span class="text-lg text-gray-400">kWh</span>
+                    </div>
+                </div>
+
+                <div class="bg-white dark:bg-gray-800 p-5 rounded-xl shadow-lg border-b-4 border-gray-500">
+                    <p class="text-sm font-medium text-gray-500">Frecuencia</p>
+                    <div class="flex items-end justify-between mt-1">
+                        <span id="frequency" class="text-3xl font-extrabold text-gray-600">--</span>
+                        <span class="text-lg text-gray-400">Hz</span>
+                    </div>
+                </div>
+
+                <div class="bg-white dark:bg-gray-800 p-5 rounded-xl shadow-lg border-b-4 border-purple-500">
+                    <p class="text-sm font-medium text-gray-500">Factor Potencia</p>
+                    <div class="flex items-end justify-between mt-1">
+                        <span id="pf" class="text-3xl font-extrabold text-purple-600">--</span>
+                    </div>
+                </div>
+
+                <div class="bg-white dark:bg-gray-800 p-5 rounded-xl shadow-lg border-b-4 border-yellow-500">
+                    <p class="text-sm font-medium text-gray-500">Costo/Hora</p>
+                    <div class="flex items-end justify-between mt-1">
+                        <span id="costoActual" class="text-3xl font-extrabold text-yellow-600">--</span>
+                        <span class="text-lg text-gray-400">$/hr</span>
+                    </div>
+                </div>
+
+                <div class="bg-white dark:bg-gray-800 p-5 rounded-xl shadow-lg border-b-4 border-green-500">
+                    <p class="text-sm font-medium text-gray-500">Costo Total</p>
+                    <div class="flex items-end justify-between mt-1">
+                        <span id="costoAcumulado" class="text-3xl font-extrabold text-green-600">--</span>
+                        <span class="text-lg text-gray-400">$</span>
+                    </div>
+                </div>
+            </div>
+
+            <div class="flex flex-wrap justify-between items-center mt-6 bg-white dark:bg-gray-800 p-4 rounded-xl shadow-lg">
+                <div class="text-sm font-medium text-green-600 flex items-center space-x-2">
+                    <div class="w-2 h-2 rounded-full bg-green-500" id="status-dot"></div>
+                    <span>Estado: <span id="statusText">Cargando...</span></span>
+                </div>
+                <button onclick="actualizarDatos(true)" class="px-4 py-2 text-sm bg-gray-200 rounded-lg hover:bg-gray-300">
+                    🔄 Actualizar
+                </button>
+                <button onclick="preResetearEnergia()" class="px-4 py-2 text-sm text-white bg-red-600 rounded-lg hover:bg-red-700">
+                    ⚠ Resetear
+                </button>
+            </div>
+        </section>
+
+        <section>
+            <h2 class="text-2xl font-bold mb-4">⚙ Configuración</h2>
+            <div class="bg-white dark:bg-gray-800 p-6 rounded-xl shadow-lg">
+                <div class="flex flex-col sm:flex-row items-center justify-between space-y-3 sm:space-y-0 sm:space-x-4">
+                    <label class="font-medium text-lg">Precio por kWh ($):</label>
+                    <input type="number" id="precioKWh" value="120" step="0.1" min="0" class="flex-grow max-w-xs p-2 border rounded-lg">
+                    <button onclick="actualizarPrecio()" class="px-6 py-2 text-sm text-white bg-green-600 rounded-lg hover:bg-green-700">
+                        💾 Guardar
+                    </button>
+                </div>
+                <p class="mt-4 text-sm text-gray-500">
+                    Precio actual: $<span id="precioActual">--</span> por kWh
+                </p>
+            </div>
+        </section>
+    </main>
+
+    <script>
+        let ultimaActualizacion = Date.now();
+        let relayState = 0;
+        let modalAction = null;
+
+        function showToast(message, type = 'success') {
+            const container = document.getElementById('toast-container');
+            const toast = document.createElement('div');
+            
+            let bgColor = type === 'success' ? 'bg-green-500' : type === 'error' ? 'bg-red-500' : 'bg-yellow-500';
+
+            toast.className = p-4 rounded-lg shadow-xl text-white ${bgColor} transition-all duration-300 transform translate-x-full opacity-0;
+            toast.textContent = message;
+            container.appendChild(toast);
+
+            setTimeout(() => toast.classList.remove('translate-x-full', 'opacity-0'), 10);
+            setTimeout(() => {
+                toast.classList.add('translate-x-full', 'opacity-0');
+                setTimeout(() => container.removeChild(toast), 300);
+            }, 4000);
+        }
+
+        function showModal(title, message, confirmCallback) {
+            document.getElementById('modal-title').textContent = title;
+            document.getElementById('modal-message').textContent = message;
+            document.getElementById('confirmation-modal').classList.remove('hidden');
+            modalAction = confirmCallback;
+        }
+
+        function hideModal(confirmed) {
+            document.getElementById('confirmation-modal').classList.add('hidden');
+            if (confirmed && modalAction) modalAction();
+            modalAction = null;
+        }
+
+        function actualizarDatos(manual = false) {
+            fetch('/api/datos')
+                .then(response => response.json())
+                .then(data => {
+                    document.getElementById('voltage').textContent = data.voltage.toFixed(1);
+                    document.getElementById('current').textContent = data.current.toFixed(3);
+                    document.getElementById('power').textContent = data.power.toFixed(1);
+                    document.getElementById('energy').textContent = data.energy.toFixed(3);
+                    document.getElementById('frequency').textContent = data.frequency.toFixed(1);
+                    document.getElementById('pf').textContent = data.pf.toFixed(2);
+                    document.getElementById('costoActual').textContent = data.costoActual.toFixed(2);
+                    document.getElementById('costoAcumulado').textContent = data.costoAcumulado.toFixed(2);
+                    document.getElementById('precioActual').textContent = data.precioPorKWh.toFixed(2);
+                    
+                    relayState = data.relayState;
+                    updateRelayUI();
+                    
+                    document.getElementById('statusText').textContent = 'Conectado';
+                    document.getElementById('status-dot').className = 'w-2 h-2 rounded-full bg-green-500';
+                })
+                .catch(error => {
+                    document.getElementById('statusText').textContent = 'Error';
+                    document.getElementById('status-dot').className = 'w-2 h-2 rounded-full bg-red-500';
+                    if (manual) showToast('Error de conexión', 'error');
+                });
+        }
+
+        function updateRelayUI() {
+            const statusEl = document.getElementById('relay-status');
+            const buttonEl = document.getElementById('relay-toggle-btn');
+            
+            if (relayState === 1) {
+                statusEl.textContent = 'ACTIVO';
+                statusEl.className = 'px-4 py-2 font-bold rounded-full text-xs uppercase bg-red-100 text-red-700';
+                buttonEl.textContent = 'APAGAR';
+                buttonEl.className = 'px-6 py-3 font-semibold text-white rounded-full shadow-lg bg-red-600 hover:scale-105 transition-transform';
+            } else {
+                statusEl.textContent = 'INACTIVO';
+                statusEl.className = 'px-4 py-2 font-bold rounded-full text-xs uppercase bg-green-100 text-green-700';
+                buttonEl.textContent = 'ENCENDER';
+                buttonEl.className = 'px-6 py-3 font-semibold text-white rounded-full shadow-lg bg-green-600 hover:scale-105 transition-transform';
+            }
+        }
+
+        function preToggleRelay() {
+            const action = relayState === 1 ? 'APAGAR' : 'ENCENDER';
+            showModal('Control de Relé', ¿Confirmas ${action} la carga?, toggleRelay);
+        }
+
+        function toggleRelay() {
+            const newState = relayState === 1 ? 'off' : 'on';
+            
+            fetch('/api/relay?state=' + newState)
+                .then(response => response.text())
+                .then(data => {
+                    showToast(data);
+                    setTimeout(() => actualizarDatos(true), 500);
+                })
+                .catch(() => showToast('Error al controlar relé', 'error'));
+        }
+        
+        function preResetearEnergia() {
+            showModal('Resetear Contador', '¿Resetear energía y costo a cero?', resetearEnergia);
+        }
+
+        function resetearEnergia() {
+            fetch('/api/reset')
+                .then(response => response.text())
+                .then(data => {
+                    showToast(data);
+                    setTimeout(() => actualizarDatos(true), 500);
+                })
+                .catch(() => showToast('Error al resetear', 'error'));
+        }
+
+        function actualizarPrecio() {
+            const precio = document.getElementById('precioKWh').value;
+            if (parseFloat(precio) < 0) {
+                showToast('Precio inválido', 'warning');
+                return;
+            }
+            
+            fetch('/api/precio?valor=' + precio)
+                .then(response => response.text())
+                .then(data => {
+                    showToast(data);
+                    setTimeout(() => actualizarDatos(true), 500);
+                })
+                .catch(() => showToast('Error al guardar precio', 'error'));
+        }
+
+        setInterval(actualizarDatos, 2000);
+        window.onload = () => actualizarDatos(true);
+    </script>
+</body>
+</html>
+)rawliteral";
+}
